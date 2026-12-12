@@ -2,9 +2,10 @@ namespace storage_backup;
 import std;
 import os;
 import .internal.backup_sha;
+import .internal.backup_zip;
 struct Receipt { pages: i64 = 0, hash: u8[32] = [0; 32], changed: bool = false, }
 fn backup_diagnostic(rc: i64) -> const u8[:] {
-    if rc == 0 { return "ok"; } if rc == 1 { return "invalid path or digest"; } if rc == 2 { return "incomplete snapshot"; } if rc == 3 { return "digest mismatch"; } return "filesystem error";
+    if rc == 5 { return "invalid archive or output limit"; } if rc == 0 { return "ok"; } if rc == 1 { return "invalid path or digest"; } if rc == 2 { return "incomplete snapshot"; } if rc == 3 { return "digest mismatch"; } return "filesystem error";
 }
 fn inspect(data: const u8[:], expected: const u8[:], out: Receipt&) -> i64 {
     if expected.len != 32 { return 1; }
@@ -50,4 +51,47 @@ fn retention(files: const File[:], prefix: const u8[:], keep: i64, now: i64, rem
         while pos > 0 && timestamp(files[ordered[pos - 1]]) < ts { ordered[pos] = ordered[pos - 1]; pos -= 1; } ordered[pos] = i;
     }
     remove.clear(); for j in stale { remove.push(j); } for i in ordered.len { if i >= keep { remove.push(ordered[i]); } } return 0;
+}
+
+// expected is always the trusted digest of the uncompressed database pages.
+fn encode_archive(data: const u8[:], name: const u8[:], expected: const u8[:], budget: i64, zip: u8[>..]&, out: Receipt&) -> i64 {
+    var tmp = Receipt { .. }; let rc = inspect(data, expected, tmp); if rc != 0 { return rc; }
+    if !backup_zip::pack_single(name, data, budget, zip) { return 5; }
+    out = tmp; return 0;
+}
+fn decode_archive(zip: const u8[:], expected: const u8[:], budget: i64, data: u8[>..]&, out: Receipt&) -> i64 {
+    if expected.len != 32 { return 1; }
+    var bytes = str(""); var info = backup_zip::Member { .. };
+    if !backup_zip::unpack_single(zip, budget, bytes, info) { return 5; }
+    var tmp = Receipt { .. }; let rc = inspect(bytes, expected, tmp); if rc != 0 { return rc; }
+    data.clear(); data.append(bytes); out = tmp; return 0;
+}
+fn read_archive(path: const u8[:], data: u8[>..]&) -> bool {
+    let fd = os_reader::open(path); if fd == 0 { return false; } defer os_reader::close(fd);
+    loop { let n = os_reader::read(fd, data, 65536); if n < 0 || data.len > 76000000 { return false; } if n == 0 { return true; } }
+}
+fn transfer_archive(src: const u8[:], dst: const u8[:], name: const u8[:], expected: const u8[:], budget: i64, pack: bool, out: Receipt&) -> i64 {
+    if src.len == 0 || dst.len == 0 || src == dst || contains(src, 0) || contains(dst, 0) || expected.len != 32 || budget < 0 { return 1; }
+    if stat_kind(src, false) != 1 { return 4; }
+    var bytes = str(""); var result = str(""); var tmp = Receipt { .. };
+    if pack {
+        if !read_bounded(src, bytes) { return 4; }
+        let rc = encode_archive(bytes, name, expected, budget, result, tmp); if rc != 0 { return rc; }
+    } else {
+        if !read_archive(src, bytes) { return 4; }
+        let rc = decode_archive(bytes, expected, budget, result, tmp); if rc != 0 { return rc; }
+    }
+    let kind = stat_kind(dst, false);
+    if kind == 1 {
+        var prior = str(""); if !read_archive(dst, prior) { return 4; }
+        if prior[..] == result[..] { out = tmp; return 0; }
+    } else if kind != 0 { return 4; }
+    if !write_file_atomic(dst, result) { return 4; }
+    tmp.changed = true; out = tmp; return 0;
+}
+fn zip_snapshot(src: const u8[:], dst: const u8[:], name: const u8[:], expected: const u8[:], budget: i64, out: Receipt&) -> i64 {
+    return transfer_archive(src, dst, name, expected, budget, true, out);
+}
+fn unzip_snapshot(src: const u8[:], dst: const u8[:], expected: const u8[:], budget: i64, out: Receipt&) -> i64 {
+    return transfer_archive(src, dst, "", expected, budget, false, out);
 }
