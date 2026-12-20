@@ -28,7 +28,7 @@ fn tree(lengths: const i64[:], strict: bool, t: Tree&) -> bool {
 fn decode(s: const u8[:], r: Bits&, t: const Tree&) -> i64 {
     var residual = 0; var base = 0;
     for j in t.depth {
-        residual = residual * 2 + bits(s, r, 1); if r.error { return -1; }
+        residual = residual * 2 + bits(s, r, 1); if r.error { break; }
         let count = t.counts[j + 1]; if residual < count { return t.items[base + residual]; }
         residual -= count; base += count;
     }
